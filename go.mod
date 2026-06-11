@@ -11,7 +11,7 @@ require (
 	github.com/gorilla/websocket v1.5.0
 	github.com/klauspost/compress v1.16.5 // indirect
 	github.com/mattbaird/elastigo v0.0.0-20170123220020-2fe47fd29e4b
-	github.com/stretchr/testify v1.8.2
+	github.com/stretchr/testify v1.11.1
 	github.com/xdg-go/scram v1.1.2
 	golang.org/x/net v0.34.0
 	golang.org/x/sys v0.29.0
@@ -19,8 +19,9 @@ require (
 	k8s.io/client-go v0.27.1
 )
 
+require github.com/andybalholm/brotli v1.2.1
+
 require (
-	github.com/andybalholm/brotli v1.2.1 // indirect
 	github.com/araddon/gou v0.0.0-20211019181548-e7d08105776c // indirect
 	github.com/bitly/go-hostpool v0.1.0 // indirect
 	github.com/bmizerany/assert v0.0.0-20160611221934-b7ed37b82869 // indirect
