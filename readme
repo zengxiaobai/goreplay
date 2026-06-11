@@ -1,0 +1,1 @@
+./gor --http-disallow-header "X-aaa: http://xxxx/game/apk/2026/_4_1779275039.apk" -http-allow-header host:update-dhs.q1.com --input-raw enp130s0f1:33366 --input-raw-bpf-filter 'dst port 33366' --output-http-compare 'http://xxxx:80,http://127.0.0.1:33366' --output-http-compare-timeout 300s --output-http-compare-report-mismatch --output-http-compare-original-host
