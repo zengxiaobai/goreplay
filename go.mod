@@ -6,7 +6,7 @@ require (
 	github.com/Shopify/sarama v1.38.1
 	github.com/aws/aws-sdk-go v1.44.262
 	github.com/cespare/xxhash/v2 v2.2.0
-	github.com/coocood/freecache v1.2.3
+	github.com/coocood/freecache v1.2.7
 	github.com/google/gopacket v1.1.20-0.20210429153827-3eaba0894325
 	github.com/gorilla/websocket v1.5.0
 	github.com/klauspost/compress v1.16.5 // indirect
@@ -19,8 +19,9 @@ require (
 	k8s.io/client-go v0.27.1
 )
 
+require github.com/andybalholm/brotli v1.2.1
+
 require (
-	github.com/andybalholm/brotli v1.2.1 // indirect
 	github.com/araddon/gou v0.0.0-20211019181548-e7d08105776c // indirect
 	github.com/bitly/go-hostpool v0.1.0 // indirect
 	github.com/bmizerany/assert v0.0.0-20160611221934-b7ed37b82869 // indirect
