@@ -4,13 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
 	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -19,6 +22,11 @@ import (
 	"github.com/andybalholm/brotli"
 	"github.com/cespare/xxhash/v2"
 )
+
+// contextKey is used to pass SNI override through request context.
+type sniContextKeyType struct{}
+
+var sniContextKey = &sniContextKeyType{}
 
 // compareLogf prints compare logs to stderr (consistent with goreplay's Debug output).
 func compareLogf(format string, args ...interface{}) {
@@ -46,6 +54,7 @@ type compareReadResult struct {
 	contentRange     string
 	etag             string
 	transferEncoding string
+	proto            string // HTTP protocol version, e.g. "HTTP/2.0" or "HTTP/1.1"
 	rawHeaders       http.Header
 	readErr          error
 }
@@ -152,6 +161,16 @@ type HTTPOutputCompareConfig struct {
 	SamplePercent   float64       `json:"output-http-compare-sample-percent"`
 	OriginalHost    bool          `json:"output-http-compare-original-host"`
 	Ignore304FromBC bool          `json:"output-http-compare-ignore-304-from-bc"`
+	DelHdrs         []string      `json:"output-http-compare-del-hdrs"`     // header names to delete
+	SetHdrs         []string      `json:"output-http-compare-set-hdrs"`     // "Name:Value" pairs
+	RewriteHdrs     []string      `json:"output-http-compare-rewrite-hdrs"` // "Name:regex,target" pairs
+}
+
+// headerRewriteRule holds a parsed header rewrite rule.
+type headerRewriteRule struct {
+	header string
+	src    *regexp.Regexp
+	target string
 }
 
 // HTTPOutputCompare sends traffic to two backends and compares response bodies.
@@ -169,6 +188,9 @@ type HTTPOutputCompare struct {
 	stop          chan struct{}
 	waitGroup     sync.WaitGroup
 	samplePercent float64
+	delHdrs       []string                     // parsed header names to delete
+	setHdrs       map[string]string            // parsed "Name:Value" pairs to set
+	rewriteHdrs   []headerRewriteRule          // parsed header rewrite rules
 }
 
 type compareMsg struct {
@@ -199,6 +221,59 @@ func NewHTTPOutputCompare(addressA, addressB, addressC string, config *HTTPOutpu
 		sp = 100
 	}
 
+	// Build transport manually (like DefaultTransport) instead of Clone().
+	// Clone() eagerly copies the internal h2transport with the old DialTLSContext,
+	// but building from scratch lets h2transport lazy-init AFTER we set our custom
+	// DialTLSContext, so both HTTP/1.1 and HTTP/2 paths use our SNI override logic.
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+
+	transport := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		TLSClientConfig:       &tls.Config{InsecureSkipVerify: config.SkipVerify},
+	}
+
+	// Custom DialTLSContext that supports per-request SNI override via context.
+	// When the target is an IP address and a hostname SNI is provided in the
+	// request context, the TLS handshake uses that hostname as ServerName.
+	// ALPN lists "h2" and "http/1.1" so HTTP/2 works when the server supports it.
+	transport.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		rawConn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+
+		serverName, _, _ := net.SplitHostPort(addr)
+
+		// If context provides an SNI override AND the target is an IP address,
+		// use the override hostname for TLS SNI.
+		if sni, ok := ctx.Value(sniContextKey).(string); ok && sni != "" {
+			if ip := net.ParseIP(serverName); ip != nil {
+				serverName = sni
+			}
+		}
+
+		tlsCfg := &tls.Config{
+			ServerName:         serverName,
+			InsecureSkipVerify: config.SkipVerify,
+			NextProtos:         []string{"h2", "http/1.1"},
+		}
+		tlsConn := tls.Client(rawConn, tlsCfg)
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			rawConn.Close()
+			return nil, err
+		}
+		return tlsConn, nil
+	}
+
 	o := &HTTPOutputCompare{
 		config:        config,
 		urlA:          addressA,
@@ -206,14 +281,15 @@ func NewHTTPOutputCompare(addressA, addressB, addressC string, config *HTTPOutpu
 		urlC:          addressC,
 		samplePercent: sp,
 		client: &http.Client{
-			Timeout: config.Timeout,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{InsecureSkipVerify: config.SkipVerify},
-			},
+			Timeout:   config.Timeout,
+			Transport: transport,
 		},
 		queue: make(chan *compareMsg, 1000),
 		stop:  make(chan struct{}),
 	}
+
+	// Parse header manipulation rules
+	o.parseHeaderRules()
 
 	if u, err := url.Parse(addressA); err == nil {
 		o.hostA = u.Host
@@ -242,6 +318,60 @@ func NewHTTPOutputCompare(addressA, addressB, addressC string, config *HTTPOutpu
 	return o
 }
 
+// parseHeaderRules parses DelHdrs, SetHdrs, and RewriteHdrs from the config
+// into the runtime fields on HTTPOutputCompare.
+func (o *HTTPOutputCompare) parseHeaderRules() {
+	// DelHdrs: each entry is a comma-separated list of header names
+	for _, v := range o.config.DelHdrs {
+		for _, name := range strings.Split(v, ",") {
+			name = strings.TrimSpace(name)
+			if name != "" {
+				o.delHdrs = append(o.delHdrs, name)
+			}
+		}
+	}
+
+	// SetHdrs: each entry is "Name:Value"
+	o.setHdrs = make(map[string]string)
+	for _, v := range o.config.SetHdrs {
+		parts := strings.SplitN(v, ":", 2)
+		if len(parts) != 2 {
+			fmt.Fprintf(os.Stderr, "[OUTPUT-HTTP-COMPARE] invalid --output-http-compare-set-hdrs format, expected 'Name:Value', got: %s\n", v)
+			continue
+		}
+		name := strings.TrimSpace(parts[0])
+		value := strings.TrimSpace(parts[1])
+		if name != "" {
+			o.setHdrs[name] = value
+		}
+	}
+
+	// RewriteHdrs: each entry is "Header:regex,target" (same format as --http-rewrite-header)
+	for _, v := range o.config.RewriteHdrs {
+		headerArr := strings.SplitN(v, ":", 2)
+		if len(headerArr) < 2 {
+			fmt.Fprintf(os.Stderr, "[OUTPUT-HTTP-COMPARE] invalid --output-http-compare-rewrite-hdrs format, expected 'Header:regex,target', got: %s\n", v)
+			continue
+		}
+		header := strings.TrimSpace(headerArr[0])
+		valArr := strings.SplitN(strings.TrimSpace(headerArr[1]), ",", 2)
+		if len(valArr) < 2 {
+			fmt.Fprintf(os.Stderr, "[OUTPUT-HTTP-COMPARE] invalid --output-http-compare-rewrite-hdrs format, expected 'Header:regex,target', got: %s\n", v)
+			continue
+		}
+		re, err := regexp.Compile(valArr[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "[OUTPUT-HTTP-COMPARE] invalid regex in --output-http-compare-rewrite-hdrs: %v\n", err)
+			continue
+		}
+		o.rewriteHdrs = append(o.rewriteHdrs, headerRewriteRule{
+			header: header,
+			src:    re,
+			target: valArr[1],
+		})
+	}
+}
+
 func (o *HTTPOutputCompare) worker() {
 	defer o.waitGroup.Done()
 	for {
@@ -266,6 +396,22 @@ func (o *HTTPOutputCompare) doRequestReplay(targetURL string, data []byte) (*htt
 	if !o.config.OriginalHost {
 		req.Host = target.Host
 	}
+	// Apply header deletion rules
+	for _, name := range o.delHdrs {
+		req.Header.Del(name)
+	}
+	// Apply header set rules
+	for name, value := range o.setHdrs {
+		req.Header.Set(name, value)
+	}
+	// Apply header rewrite rules
+	for _, rule := range o.rewriteHdrs {
+		oldValue := req.Header.Get(rule.header)
+		if rule.src.MatchString(oldValue) {
+			newValue := rule.src.ReplaceAllString(oldValue, rule.target)
+			req.Header.Set(rule.header, newValue)
+		}
+	}
 	// Preserve original X-WYCDN-Request-ID and add gor-compare marker as suffix
 	originalReqID := req.Header.Get(compareMarkerHeader)
 	if originalReqID != "" {
@@ -286,6 +432,24 @@ func (o *HTTPOutputCompare) doRequest(targetURL string, data []byte) (compareRea
 	req, err := o.doRequestReplay(targetURL, data)
 	if err != nil {
 		return compareReadResult{}, err
+	}
+
+	// When the target is an IP address over HTTPS and OriginalHost is enabled,
+	// Go's HTTP client would use the IP as TLS SNI, causing cert verification
+	// failures. Inject the original hostname as SNI via request context.
+	if req.URL.Scheme == "https" && o.config.OriginalHost {
+		host, _, _ := net.SplitHostPort(req.URL.Host)
+		// req.Host may not have a port; SplitHostPort returns empty host
+		// when there's no colon. Use req.Host directly and strip port manually.
+		sni := req.Host
+		if h, _, err := net.SplitHostPort(req.Host); err == nil {
+			sni = h
+		}
+		if net.ParseIP(host) != nil {
+			if sni != "" && net.ParseIP(sni) == nil {
+				req = req.WithContext(context.WithValue(req.Context(), sniContextKey, sni))
+			}
+		}
 	}
 
 	resp, err := o.client.Do(req)
@@ -323,6 +487,7 @@ func (o *HTTPOutputCompare) doRequest(targetURL string, data []byte) (compareRea
 	}
 
 	result.statusCode = resp.StatusCode
+	result.proto = resp.Proto
 	result.contentLength = resp.Header.Get("Content-Length")
 	if result.contentLength == "" {
 		result.contentLength = fmt.Sprintf("%d", result.size)
@@ -387,22 +552,27 @@ func (o *HTTPOutputCompare) sendAndCompare(cm *compareMsg) {
 	endBFmt := endB.Format(timeFmt)
 
 	// Helper to format debug headers with backend host label
-	debugHdr := func(r compareReadResult, backendHost string) string {
-		return fmt.Sprintf("%s: STATUS=%d CL=%q CE=%q CR=%q ETAG=%q TE=%q",
+	debugHdr := func(r compareReadResult, reqErr error, backendHost string) string {
+		s := fmt.Sprintf("%s: PROTO=%s STATUS=%d CL=%q CE=%q CR=%q ETAG=%q TE=%q",
 			backendHost,
+			r.proto,
 			r.statusCode,
 			r.contentLength, r.contentEncoding, r.contentRange, r.etag, r.transferEncoding)
+		if reqErr != nil && reqErr != io.EOF {
+			s += fmt.Sprintf(" ERR=%q", reqErr.Error())
+		}
+		return s
 	}
 
 	compareLogf("[COMPARE-DEBUG] UUID=%s ReqID=%s URL=%s Range=%s A_start=%s A_end=%s A_elapsed=%s B_start=%s B_end=%s B_elapsed=%s\n  %s\n  %s",
 		cm.uuid, cm.reqID, cm.urlStr, cm.rangeHdr,
 		startAFmt, endAFmt, elapsedA,
 		startBFmt, endBFmt, elapsedB,
-		debugHdr(resA, o.hostA), debugHdr(resB, o.hostB))
+		debugHdr(resA, errA, o.hostA), debugHdr(resB, errB, o.hostB))
 
 	hdr := func(r compareReadResult, backendHost string) string {
-		return fmt.Sprintf("CODE=%d CL=%s CE=%s CR=%s ETAG=%s TE=%s %s",
-			r.statusCode, r.contentLength, r.contentEncoding, r.contentRange, r.etag, r.transferEncoding, backendHost)
+		return fmt.Sprintf("PROTO=%s CODE=%d CL=%s CE=%s CR=%s ETAG=%s TE=%s %s",
+			r.proto, r.statusCode, r.contentLength, r.contentEncoding, r.contentRange, r.etag, r.transferEncoding, backendHost)
 	}
 
 	readErrStr := func(err error) string {
@@ -436,8 +606,9 @@ func (o *HTTPOutputCompare) sendAndCompare(cm *compareMsg) {
 	// A and B don't match
 	if o.urlC != "" {
 		// Send to C for validation
-		compareLogf("[COMPARE-MISMATCH] UUID=%s ReqID=%s URL=%s Range=%s XXH_A=%016x XXH_B=%016x, sending to C for validation",
-			cm.uuid, cm.reqID, cm.urlStr, cm.rangeHdr, hashA, hashB)
+		compareLogf("[COMPARE-MISMATCH] UUID=%s ReqID=%s URL=%s Range=%s XXH_A=%016x XXH_B=%016x errA=%s errB=%s, sending to C for validation",
+			cm.uuid, cm.reqID, cm.urlStr, cm.rangeHdr, hashA, hashB,
+			readErrStr(errA), readErrStr(errB))
 
 		startC := time.Now()
 		resC, errC := o.doRequest(o.urlC, cm.data)
@@ -449,7 +620,7 @@ func (o *HTTPOutputCompare) sendAndCompare(cm *compareMsg) {
 		hashC, lenC := extractHashAndSize(resC)
 
 		compareLogf("[COMPARE-INFO-C] UUID=%s C_start=%s C_end=%s C_elapsed=%s\n  %s",
-			cm.uuid, startCFmt, endCFmt, elapsedC, debugHdr(resC, o.hostC))
+			cm.uuid, startCFmt, endCFmt, elapsedC, debugHdr(resC, errC, o.hostC))
 
 		// Check if we should ignore this scenario where A is 200 and B or C is 304
 		if o.config.Ignore304FromBC && resA.statusCode == 200 && (resB.statusCode == 304 || resC.statusCode == 304) {
@@ -567,7 +738,11 @@ func (o *HTTPOutputCompare) PluginWrite(msg *Message) (n int, err error) {
 	rangeHdr := ""
 	var reqHeaders http.Header
 	if err == nil {
-		urlStr = req.URL.Scheme + "://" + req.Host + req.URL.RequestURI()
+		scheme := req.URL.Scheme
+		if scheme == "" {
+			scheme = "http" // raw HTTP capture won't have a scheme
+		}
+		urlStr = scheme + "://" + req.Host + req.URL.RequestURI()
 		reqID = req.Header.Get("X-WYCDN-Request-ID")
 		rangeHdr = req.Header.Get("Range")
 		reqHeaders = req.Header

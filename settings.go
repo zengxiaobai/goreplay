@@ -236,6 +236,9 @@ func init() {
 	flag.Float64Var(&Settings.OutputHTTPCompareConfig.SamplePercent, "output-http-compare-sample-percent", 100, "Percentage of captured requests to forward for comparison (0-100). Default 100 (all requests). Example: --output-http-compare-sample-percent 10 means only 10% of requests are compared.")
 	flag.BoolVar(&Settings.OutputHTTPCompareConfig.OriginalHost, "output-http-compare-original-host", false, "If enabled, preserves the original Host header instead of replacing it with the --output-http-compare backend host. Useful when backends are selected by Host header.")
 	flag.BoolVar(&Settings.OutputHTTPCompareConfig.Ignore304FromBC, "output-http-compare-ignore-304-from-bc", false, "If enabled, ignores mismatch when A returns 200 and B or C return 304.")
+	flag.Var(&MultiOption{&Settings.OutputHTTPCompareConfig.DelHdrs}, "output-http-compare-del-hdrs", "Delete specified headers from forwarded requests. Multiple headers can be comma-separated. Example: --output-http-compare-del-hdrs 'X-Custom-Header,Another-Header'")
+	flag.Var(&MultiOption{&Settings.OutputHTTPCompareConfig.SetHdrs}, "output-http-compare-set-hdrs", "Set or add headers to forwarded requests. Format: 'Name:Value'. Example: --output-http-compare-set-hdrs 'X-Custom:value1'")
+	flag.Var(&MultiOption{&Settings.OutputHTTPCompareConfig.RewriteHdrs}, "output-http-compare-rewrite-hdrs", "Rewrite header values using regex. Format: 'Header:regex,target'. Example: --output-http-compare-rewrite-hdrs 'Host:example.com,newhost.com'")
 	/* outputHTTPCompareConfig */
 
 	/* outputHTTPConfig */
